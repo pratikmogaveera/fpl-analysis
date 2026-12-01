@@ -68,6 +68,7 @@ The richest table. One row per player.
 | `transfers_out` | int | Total transfers out (season) |
 | `transfers_in_event` | int | Transfers in this GW |
 | `transfers_out_event` | int | Transfers out this GW |
+| `price_change_percent` | float | Price change since season start as a percentage |
 
 ### Season Stats
 
@@ -336,7 +337,7 @@ Season split by month. Used for monthly mini-league scoring.
 - **String numbers:** `form`, `points_per_game`, `ep_next`, `influence`, `creativity`, `threat`, `ict_index`, `expected_*` are all stored as strings — cast to float before using.
 - **Null fields:** `chance_of_playing_*` is null (not 100) when no injury concern. Treat null as 100%.
 - **Team strength:** `strength_attack/defence` sub-ratings are 0 at season start. Use `strength_overall_home/away` for fixture difficulty early in the season.
-- **Season state:** This data is pre-season (GW1 deadline Aug 21, 2026). No GW has been played yet.
+- **Season state:** GW12 played, GW13 (December) upcoming.
 
 ---
 
@@ -369,7 +370,7 @@ These columns do not exist in the API response. They are derived in the notebook
 | `minutes_confidence` | `(minutes / conf_denominator).clip(upper=1.0)` | Current-season confidence. Pre-season: `conf_denominator = 38 × 90`. In-season: `curr_gw_id × 90`. |
 | `ppg_last_confidence` | `(minutes_last / (38 × 90)).clip(upper=1.0)` | Always uses full-season denominator — `ppg_last` is last-season data. |
 
-Columns multiplied by `minutes_confidence` before normalization: `clean_sheets_per_90`, `saves_per_90`, `defensive_contribution`, `points_per_game`, `form`
+Columns multiplied by `minutes_confidence` before normalization: `clean_sheets_per_90`, `saves_per_90`, `defensive_contribution_per_90`, `points_per_game`, `form`
 
 Columns multiplied by `ppg_last_confidence` before normalization: `ppg_last`
 
