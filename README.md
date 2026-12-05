@@ -78,14 +78,18 @@ python explore.py           # display per-position correlation heatmaps interact
 python explore.py --save    # save heatmaps as PNG to data/
 ```
 
-Use the heatmaps to understand which stats correlate most strongly with `total_points` per position, and adjust the `*_WEIGHTS` dicts in the notebook accordingly.
+Use the heatmaps to understand which stats correlate most strongly with `total_points` per position. Update the `*_WEIGHTS` dicts in `scoring.py` — both the notebook and backtest pick up the change automatically.
+
+Good retuning checkpoints: pre-season (GW0), early season (GW3–5), mid-season (GW12–14), late season (GW28–30). Don't retune every week — that overfits to noise.
 
 ## File Structure
 
 ```
 fpl-analysis/
 ├── fetch.py             — fetches bootstrap API, saves JSON + updates xlsx files
+├── scoring.py           — single source of truth: weights, pipeline functions (shared by notebook + backtest)
 ├── explore.py           — correlation analysis tool for weight tuning (per-position heatmaps)
+├── backtest.py          — validates model rankings against actual per-GW points
 ├── models.py            — TypedDict definitions for FPL API responses
 ├── fpl_analysis.ipynb   — full analysis notebook (self-contained, runs top to bottom)
 ├── requirements.txt     — Python dependencies
@@ -94,12 +98,64 @@ fpl-analysis/
 │   ├── reports/         — weekly markdown reports (gw{n}-dd-mm-yyyy.md)
 │   ├── players_master.xlsx  — elements data, one sheet per GW (GW0 = pre-season / last season)
 │   ├── teams_master.xlsx    — teams data, one sheet per GW
-│   └── fixtures_master.xlsx — fixtures data, one sheet per GW (fixtures for upcoming GW)
+│   └── fixtures_master.xlsx — all fixtures (single sheet, filtered by event number at runtime)
 ├── DATA.md              — full FPL API field reference
 ├── PLAN.md              — project roadmap
 ├── NOTES.md             — learning notes and Q&A
 └── README.md            — this file
 ```
+
+## Weekly Usage
+
+**Every gameweek, run these two things — nothing else changes.**
+
+```bash
+# 1. After the previous GW finishes (before the next one starts)
+python fetch.py
+
+# 2. Open the notebook and run all cells top to bottom
+jupyter notebook fpl_analysis.ipynb
+```
+
+Before running the notebook, fill in your personal lists in the config cell (they default to `[]` in the committed version):
+
+```python
+my_team_players   = [123456, ...]  # your current squad — player code values
+watchlist_players = [78910, ...]   # players you're tracking
+MUST_HAVE_PLAYERS = [...]          # force into the LP optimizer
+AVOID_PLAYERS     = [...]          # exclude from the LP optimizer
+```
+
+Player `code` values appear in the recommendation output tables.
+
+**What the notebook produces:**
+
+| Section | What it shows |
+|---|---|
+| Recommendations | Top 15 per position ranked by `next_gw_score` |
+| Differential picks | Low-ownership players with strong scoring potential |
+| Captain picks | Ceiling-focused ranking for the armband |
+| Value picks | Best score per £1m of cost |
+| Watchlist / My Team | Your players ranked in position context |
+| Squad optimizer | Mathematically optimal 15-player squad (LP) |
+| Free Hit optimizer | Optimal squad for a Free Hit chip |
+| Export | Saves a markdown report to `data/reports/` when `SAVE_OUTPUT = True` |
+
+**After the GW plays out**, run the backtest to check how the model performed:
+
+```bash
+python backtest.py --gw 14    # single GW
+python backtest.py            # all GWs — shows summary Spearman r per position
+```
+
+**When to retune weights** (every ~10 GWs, not every week):
+
+```bash
+python explore.py --save      # regenerate correlation heatmaps to data/
+# then update WEIGHTS dicts in scoring.py — notebook + backtest pick up the change automatically
+```
+
+---
 
 ## How the Scoring Model Works
 

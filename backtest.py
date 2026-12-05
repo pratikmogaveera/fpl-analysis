@@ -2,16 +2,22 @@
 backtest.py — Retroactive scoring model validation.
 
 For each available GW pair (predict_sheet → actual_sheet), re-runs the full
-scoring pipeline on the prediction sheet and compares the resulting rankings
-against actual event_points from the next sheet.
+scoring pipeline on the prediction sheet and compares resulting rankings
+against per-GW points (computed as total_points diff between consecutive sheets).
 
-Metrics per position:
-  - Spearman rank correlation between next_gw_score rank and event_points rank
-  - Top-N precision: % of top-N predicted players that appeared in top-N actual scorers
+The diff approach is more robust than event_points: it's correct regardless of
+when fetch.py ran relative to the GW deadline.
+
+Metrics per position per GW:
+  - model_r:      Spearman rank correlation between next_gw_score and actual gw_points
+  - baseline_r:   same metric using points_per_game as a naive predictor
+  - top-N prec:   % overlap between top-N predicted and top-N actual scorers
+  - pts_captured: points scored by top-N picks / points scored by optimal top-N (%)
 
 Usage:
-    python backtest.py            # runs all available GW pairs
-    python backtest.py --top 10   # change top-N (default: 15)
+    python backtest.py              # all available GW pairs
+    python backtest.py --top 5      # top-N threshold (default 5)
+    python backtest.py --gw 14      # single GW only
 """
 
 import argparse
@@ -20,77 +26,12 @@ import pandas as pd
 from scipy.stats import spearmanr
 from tabulate import tabulate
 
-# ── Constants (mirrors fpl_analysis.ipynb) ────────────────────────────────────
-
-POSITION_MASTER = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
-
-PLAYERS_NUMERIC_COLUMNS = [
-    "form", "points_per_game", "ep_next", "influence", "creativity",
-    "threat", "ict_index", "value_form", "value_season", "selected_by_percent",
-    "expected_goals", "expected_assists", "expected_goal_involvements",
-    "expected_goals_conceded", "clean_sheets_per_90", "saves_per_90",
-    "ppg_last", "defensive_contribution",
-]
-
-PLAYERS_NORMALIZATION_COLUMNS = [
-    "form", "points_per_game", "ep_next", "fdr", "ict_index",
-    "influence", "expected_goal_involvements", "expected_goals",
-    "chance_of_playing_next_round", "clean_sheets_per_90", "saves_per_90",
-    "threat", "ppg_last", "defensive_contribution",
-]
-
-GKP_WEIGHTS = {
-    "ep_next": 0.25,
-    "fdr": 0.05,
-    "chance_of_playing_next_round": 0.025,
-    "clean_sheets_per_90": 0.35,
-    "saves_per_90": 0.125,
-}
-DEF_WEIGHTS = {
-    "ep_next": 0.30,
-    "fdr": 0.05,
-    "chance_of_playing_next_round": 0.025,
-    "ict_index": 0.075,
-    "influence": 0.075,
-    "defensive_contribution": 0.10,
-    "clean_sheets_per_90": 0.125,
-}
-MID_WEIGHTS = {
-    "ep_next": 0.20,
-    "fdr": 0.05,
-    "chance_of_playing_next_round": 0.025,
-    "ict_index": 0.11,
-    "influence": 0.11,
-    "defensive_contribution": 0.10,
-    "expected_goal_involvements": 0.13,
-}
-FWD_WEIGHTS = {
-    "ep_next": 0.25,
-    "fdr": 0.05,
-    "chance_of_playing_next_round": 0.025,
-    "threat": 0.15,
-    "ict_index": 0.25,
-    "expected_goals": 0.075,
-}
-
-POSITION_WEIGHTS = {"GKP": GKP_WEIGHTS, "DEF": DEF_WEIGHTS, "MID": MID_WEIGHTS, "FWD": FWD_WEIGHTS}
-PRESEASON_DATA_SHEET = "GW0"
-
-
-# ── Season blend ──────────────────────────────────────────────────────────────
-
-def get_season_weights(gws_played: int) -> tuple[float, float, float]:
-    """Returns (ppg_last_w, ppg_curr_w, form_curr_w) based on GWs played."""
-    if gws_played < 1:
-        return 1, 0, 0
-    elif gws_played < 4:
-        return 0.7, 0.2, 0.1
-    elif gws_played < 7:
-        return 0.4, 0.3, 0.3
-    elif gws_played < 11:
-        return 0.1, 0.4, 0.5
-    else:
-        return 0, 0.45, 0.55
+from scoring import (
+    POSITION_MASTER,
+    PRESEASON_DATA_SHEET,
+    prepare_players_df,
+    apply_scoring_pipeline,
+)
 
 
 # ── Scoring pipeline ──────────────────────────────────────────────────────────
@@ -103,100 +44,63 @@ def score_gw(
     fixtures_df: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Re-runs the full scoring pipeline for a given prediction sheet.
+    Runs the full scoring pipeline for a given prediction sheet.
 
-    predict_sheet: the GW sheet used as input (e.g. 'GW0' to predict GW1)
-    next_gw_id:    the GW being predicted (e.g. 1)
-    Returns a DataFrame with columns: code, web_name, position, next_gw_score
+    predict_sheet : GW sheet used as model input (e.g. 'GW3' to predict GW4)
+    next_gw_id    : the GW number being predicted (e.g. 4)
+
+    Returns DataFrame with: code, web_name, position, next_gw_score, points_per_game_raw
+    points_per_game_raw (before confidence dampening) is used for the baseline Spearman comparison.
     """
     curr_gw_id = next_gw_id - 1
 
-    players_df = pd.read_excel(xl_players, sheet_name=predict_sheet)
-    players_df_last = pd.read_excel(xl_players, sheet_name=PRESEASON_DATA_SHEET)
+    players_df_raw = pd.read_excel(xl_players, sheet_name=predict_sheet)
+    players_df_last_season_raw = pd.read_excel(xl_players, sheet_name=PRESEASON_DATA_SHEET)
     teams_df = pd.read_excel(xl_teams, sheet_name=predict_sheet)
-    current_gw_fixtures = fixtures_df[fixtures_df["event"] == next_gw_id]
 
-    # Join last-season ppg from GW0.
-    players_df_last = players_df_last[["points_per_game", "minutes", "code"]].rename(
-        columns={"points_per_game": "ppg_last", "minutes": "minutes_last"}
-    )
-    players_df = players_df.merge(players_df_last, on="code", how="left")
-    players_df["ppg_last"] = players_df["ppg_last"].fillna(0)
-    players_df["minutes_last"] = players_df["minutes_last"].fillna(0)
+    # Prepare: merge last-season data, cast types, fill nulls, filter status.
+    players_df = prepare_players_df(players_df_raw, players_df_last_season_raw, teams_df)
 
-    players_df["position"] = players_df["element_type"].map(POSITION_MASTER)
-    players_df["team_name"] = players_df["team"].map(dict(zip(teams_df["id"], teams_df["name"])))
+    # Save raw points_per_game before confidence dampening for the naive baseline comparison.
+    players_df["points_per_game_raw"] = players_df["points_per_game"]
 
-    # Cast string-encoded numeric columns.
-    for col in PLAYERS_NUMERIC_COLUMNS:
-        players_df[col] = pd.to_numeric(players_df[col], errors="coerce")
-
-    players_df["chance_of_playing_next_round"] = players_df["chance_of_playing_next_round"].fillna(100)
-    players_df["ep_next"] = players_df["ep_next"].fillna(0)
-
-    # Drop unavailable players.
-    players_df = players_df[players_df["status"].isin(["a", "i", "d"])]
-
-    # minutes_confidence dampening.
-    conf_denominator = curr_gw_id * 90 if curr_gw_id > 0 else 38 * 90
-    players_df["minutes_confidence"] = (players_df["minutes"] / conf_denominator).clip(upper=1.0)
-
-    ppg_last_confidence = (players_df["minutes_last"] / (38 * 90)).clip(upper=1.0)
-    players_df["ppg_last"] = players_df["ppg_last"] * ppg_last_confidence
-
-    for col in ["clean_sheets_per_90", "saves_per_90", "defensive_contribution", "points_per_game", "form"]:
-        players_df[col] = players_df[col] * players_df["minutes_confidence"]
-
-    # FDR for the predicted GW.
-    home = current_gw_fixtures[["team_h", "team_h_difficulty"]].rename(
-        columns={"team_h": "team_id", "team_h_difficulty": "fdr"}
-    )
-    away = current_gw_fixtures[["team_a", "team_a_difficulty"]].rename(
-        columns={"team_a": "team_id", "team_a_difficulty": "fdr"}
-    )
-    fdr_map = dict(zip(pd.concat([home, away])["team_id"], pd.concat([home, away])["fdr"]))
-    players_df["fdr"] = players_df["team"].map(fdr_map)
-
-    players_df = players_df.copy()
-
-    # Normalize.
-    for col in PLAYERS_NORMALIZATION_COLUMNS:
-        col_min = players_df[col].min()
-        col_max = players_df[col].max()
-        denominator = col_max - col_min if col_max != col_min else 1
-        if col in ["fdr", "saves_per_90"]:
-            players_df[f"{col}_norm"] = 1 - ((players_df[col] - col_min) / denominator)
-        else:
-            players_df[f"{col}_norm"] = (players_df[col] - col_min) / denominator
-
-    # Season-aware consistency blend.
-    ppg_last_w, ppg_curr_w, form_curr_w = get_season_weights(curr_gw_id)
-    form_ppg_weights = {
-        "ppg_last": 0.20 * ppg_last_w,
-        "points_per_game": 0.20 * ppg_curr_w,
-        "form": 0.20 * form_curr_w,
-    }
-
-    # Score per position.
-    for pos, pos_weights in POSITION_WEIGHTS.items():
-        weights = {**pos_weights, **form_ppg_weights}
-        mask = players_df["position"] == pos
-        players_df.loc[mask, "next_gw_score"] = sum(
-            [players_df.loc[mask, f"{col}_norm"] * w for col, w in weights.items()]
+    # Attach fdr_avg for the predicted GW.
+    # Backtest always uses a single-GW FDR window (window=1 equivalent of fdr_avg).
+    gw_fixtures = fixtures_df[fixtures_df["event"] == next_gw_id]
+    if gw_fixtures.empty:
+        players_df["fdr_avg"] = 3  # neutral fallback: no fixture data for this GW
+    else:
+        home_fdr = gw_fixtures[["team_h", "team_h_difficulty"]].rename(
+            columns={"team_h": "team_id", "team_h_difficulty": "fdr_avg"}
         )
+        away_fdr = gw_fixtures[["team_a", "team_a_difficulty"]].rename(
+            columns={"team_a": "team_id", "team_a_difficulty": "fdr_avg"}
+        )
+        fdr_map = dict(zip(
+            pd.concat([home_fdr, away_fdr])["team_id"],
+            pd.concat([home_fdr, away_fdr])["fdr_avg"],
+        ))
+        players_df["fdr_avg"] = players_df["team"].map(fdr_map).fillna(3.0)
 
-    return players_df[["code", "web_name", "position", "next_gw_score"]].dropna(subset=["next_gw_score"])
+    # Score: fringe filter, minutes_confidence, normalisation, weighted sum.
+    players_df = apply_scoring_pipeline(players_df, curr_gw_id)
+
+    return players_df[
+        ["code", "web_name", "position", "next_gw_score", "points_per_game_raw"]
+    ].dropna(subset=["next_gw_score"])
 
 
 # ── Metrics ───────────────────────────────────────────────────────────────────
 
-def evaluate(predicted_df: pd.DataFrame, actual_df: pd.DataFrame, top_n: int) -> dict:
+def evaluate(predicted_df: pd.DataFrame, gw_pts_df: pd.DataFrame, top_n: int) -> list[dict]:
     """
-    Joins predicted next_gw_score against actual event_points.
-    Returns per-position metrics dict.
+    Joins predicted next_gw_score against actual gw_points.
+    Returns per-position metrics list.
+
+    gw_pts_df must have columns: code, gw_points
     """
-    actual = actual_df[["code", "event_points"]].copy()
-    merged = predicted_df.merge(actual, on="code", how="inner")
+    merged = predicted_df.merge(gw_pts_df, on="code", how="inner")
+    merged = merged.dropna(subset=["gw_points"])
 
     results = []
     for pos in POSITION_MASTER.values():
@@ -204,24 +108,39 @@ def evaluate(predicted_df: pd.DataFrame, actual_df: pd.DataFrame, top_n: int) ->
         if len(pos_df) < 2:
             continue
 
-        # Rank both — higher score/points = rank 1.
+        # Rank — higher score/points = rank 1.
         pos_df["pred_rank"] = pos_df["next_gw_score"].rank(ascending=False, method="min")
-        pos_df["actual_rank"] = pos_df["event_points"].rank(ascending=False, method="min")
+        pos_df["actual_rank"] = pos_df["gw_points"].rank(ascending=False, method="min")
+        pos_df["ppg_rank"] = pos_df["points_per_game_raw"].rank(ascending=False, method="min")
 
-        # Spearman correlation between the two rank columns.
-        corr, pvalue = spearmanr(pos_df["pred_rank"], pos_df["actual_rank"])
+        # Spearman: model vs actual.
+        model_r, model_p = spearmanr(pos_df["pred_rank"], pos_df["actual_rank"])
+
+        # Spearman: naive ppg baseline vs actual.
+        # Answers: does the model beat simply ranking by season average?
+        base_r, _ = spearmanr(pos_df["ppg_rank"], pos_df["actual_rank"])
 
         # Top-N precision: overlap between top-N predicted and top-N actual.
         top_predicted = set(pos_df.nsmallest(top_n, "pred_rank")["code"])
         top_actual = set(pos_df.nsmallest(top_n, "actual_rank")["code"])
-        precision = len(top_predicted & top_actual) / top_n * 100
+        overlap = len(top_predicted & top_actual)
+        precision = overlap / top_n * 100
+
+        # Points captured: sum of points from top-N picks vs sum of points from optimal top-N.
+        # 100% = you picked the perfect top-N. 0% = zero overlap with actual top scorers.
+        top_pred_pts = pos_df[pos_df["code"].isin(top_predicted)]["gw_points"].sum()
+        top_actual_pts = pos_df[pos_df["code"].isin(top_actual)]["gw_points"].sum()
+        pts_captured = (top_pred_pts / top_actual_pts * 100) if top_actual_pts > 0 else 0
 
         results.append({
-            "position": pos,
-            "n_players": len(pos_df),
-            "spearman_r": round(corr, 3),
-            "p_value": round(pvalue, 4),
-            "top_n_precision": f"{precision:.0f}%  ({len(top_predicted & top_actual)}/{top_n})",
+            "pos": pos,
+            "n": len(pos_df),
+            "model_r": round(model_r, 3),
+            "baseline_r": round(base_r, 3),
+            "vs_base": round(model_r - base_r, 3),
+            f"top{top_n}_prec": f"{precision:.0f}%  ({overlap}/{top_n})",
+            "pts_captured": f"{pts_captured:.0f}%",
+            "p": round(model_p, 3),
         })
 
     return results
@@ -229,69 +148,98 @@ def evaluate(predicted_df: pd.DataFrame, actual_df: pd.DataFrame, top_n: int) ->
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main(top_n: int) -> None:
+def main(top_n: int, target_gw: int | None) -> None:
     xl_players = pd.ExcelFile("./data/players_master.xlsx")
     xl_teams = pd.ExcelFile("./data/teams_master.xlsx")
     fixtures_df = pd.read_excel("./data/fixtures_master.xlsx", sheet_name="Fixtures")
 
-    # Discover available GW sheets (GW0, GW1, GW2, ...) sorted numerically.
     gw_sheets = sorted(
         [s for s in xl_players.sheet_names if s.startswith("GW")],
         key=lambda s: int(s[2:]),
     )
-    print(f"Available sheets: {gw_sheets}\n")
+    print(f"Sheets available: {gw_sheets}\n")
 
-    # Build pairs: (predict_sheet, actual_sheet, next_gw_id)
-    # GW0 → predict GW1 using GW1 actual event_points
-    # GW1 → predict GW2 using GW2 actual event_points
+    # Build pairs: (predict_sheet, actual_sheet, next_gw_id).
     pairs = []
     for i in range(len(gw_sheets) - 1):
         predict_sheet = gw_sheets[i]
         actual_sheet = gw_sheets[i + 1]
-        next_gw_id = int(actual_sheet[2:])  # GW1 → 1, GW2 → 2
-        pairs.append((predict_sheet, actual_sheet, next_gw_id))
+        next_gw_id = int(actual_sheet[2:])
+        if target_gw is None or next_gw_id == target_gw:
+            pairs.append((predict_sheet, actual_sheet, next_gw_id))
 
     if not pairs:
-        print("Not enough GW sheets to backtest. Need at least GW0 + GW1.")
+        gw_label = f"GW{target_gw}" if target_gw else "any GW"
+        print(f"No valid pairs found for {gw_label}. Need two consecutive sheets.")
         return
 
     all_results = []
 
     for predict_sheet, actual_sheet, next_gw_id in pairs:
-        print(f"{'─' * 60}")
-        print(f"Predicting GW{next_gw_id}  |  Input: {predict_sheet}  →  Actual: {actual_sheet}")
-        print(f"{'─' * 60}")
+        print(f"{'─' * 68}")
+        print(f"Predicting GW{next_gw_id}  │  Input: {predict_sheet}  →  Actual: {actual_sheet}")
+        print(f"{'─' * 68}")
 
         predicted_df = score_gw(predict_sheet, next_gw_id, xl_players, xl_teams, fixtures_df)
-        actual_df = pd.read_excel(xl_players, sheet_name=actual_sheet)[["code", "event_points"]]
+
+        # Per-GW points.
+        # Season boundary (GW0->GW1): GW0 total_points holds last season's cumulative
+        # totals (not yet reset), so the diff produces garbage. Use event_points instead.
+        # All other pairs: total_points diff between consecutive sheets is reliable.
+        if predict_sheet == PRESEASON_DATA_SHEET:
+            actual_raw = pd.read_excel(xl_players, sheet_name=actual_sheet)[["code", "event_points"]]
+            actual_df = actual_raw.rename(columns={"event_points": "gw_points"})
+        else:
+            prev_pts = pd.read_excel(xl_players, sheet_name=predict_sheet)[["code", "total_points"]]
+            curr_pts = pd.read_excel(xl_players, sheet_name=actual_sheet)[["code", "total_points"]]
+            gw_pts = prev_pts.merge(curr_pts, on="code", suffixes=("_prev", "_curr"))
+            gw_pts["gw_points"] = gw_pts["total_points_curr"] - gw_pts["total_points_prev"]
+            actual_df = gw_pts[["code", "gw_points"]]
 
         results = evaluate(predicted_df, actual_df, top_n)
-
         for r in results:
             r["gw"] = f"GW{next_gw_id}"
 
-        print(tabulate(results, headers="keys", tablefmt="rounded_outline", floatfmt=".3f"))
+        print(tabulate(results, headers="keys", tablefmt="rounded_outline"))
         print()
         all_results.extend(results)
 
-    # Summary across all GWs.
+    # Summary across all evaluated GWs.
     if len(pairs) > 1:
-        print(f"{'═' * 60}")
-        print("Summary — average Spearman r per position across all GWs")
-        print(f"{'═' * 60}")
         summary_df = pd.DataFrame(all_results)
-        summary = (
-            summary_df.groupby("position")["spearman_r"]
+        avg = (
+            summary_df.groupby("pos")["model_r"]
             .agg(["mean", "min", "max"])
             .round(3)
             .reset_index()
         )
-        summary.columns = ["position", "avg_r", "min_r", "max_r"]
-        print(tabulate(summary.to_dict("records"), headers="keys", tablefmt="rounded_outline"))
+        avg_base = (
+            summary_df.groupby("pos")["baseline_r"]
+            .mean()
+            .round(3)
+            .reset_index()
+            .rename(columns={"baseline_r": "avg_base_r"})
+        )
+        summary = avg.merge(avg_base, on="pos")
+        summary.columns = ["pos", "avg_model_r", "min_r", "max_r", "avg_base_r"]
+        summary["avg_vs_base"] = (summary["avg_model_r"] - summary["avg_base_r"]).round(3)
+
+        print(f"{'═' * 68}")
+        print(f"Summary — avg Spearman r across {len(pairs)} GWs")
+        print(f"avg_vs_base > 0 means the model beats naive ppg ranking for that position")
+        print(f"{'═' * 68}")
+        print(tabulate(summary.to_dict("records"), headers="keys", tablefmt="rounded_outline", floatfmt=".3f"))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Backtest FPL scoring model.")
-    parser.add_argument("--top", type=int, default=15, help="Top-N for precision metric (default: 15)")
+    parser.add_argument(
+        "--top", type=int, default=5,
+        help="Top-N threshold for precision and pts-captured metrics (default 5)"
+    )
+    parser.add_argument(
+        "--gw", type=int, default=None,
+        help="Evaluate a single GW only (e.g. --gw 14). Omit to run all available GWs."
+    )
     args = parser.parse_args()
-    main(top_n=args.top)
+    main(top_n=args.top, target_gw=args.gw)
