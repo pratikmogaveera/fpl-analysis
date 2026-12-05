@@ -131,10 +131,12 @@ Each position uses a different set of scoring factors backed by correlation anal
 
 | Position | Key factors |
 |----------|------------|
-| GKP | `clean_sheets_per_90`, `saves_per_90` (inverted), `ep_next`, `fdr`, `chance_of_playing` |
-| DEF | `ict_index`, `clean_sheets_per_90`, `ep_next`, `fdr`, `chance_of_playing` |
-| MID | `ict_index`, `ep_next`, `fdr`, `chance_of_playing` |
-| FWD | `threat`, `ep_next`, `fdr`, `chance_of_playing` |
+| GKP | `clean_sheets_per_90` (0.40), `ep_next` (0.20), `saves_per_90` inverted (0.125), `fdr_avg` (0.05), `chance_of_playing` (0.025) |
+| DEF | `ep_next` (0.25), `clean_sheets_per_90` (0.175), `defensive_contribution_per_90` (0.15), `ict_index` (0.075), `influence` (0.075), `fdr_avg` (0.05), `chance_of_playing` (0.025) |
+| MID | `expected_goal_involvements` (0.20), `ict_index` (0.175), `influence` (0.175), `ep_next` (0.15), `fdr_avg` (0.05), `chance_of_playing` (0.025), `defensive_contribution_per_90` (0.025) |
+| FWD | `ict_index` (0.275), `threat` (0.20), `ep_next` (0.175), `expected_goals` (0.075), `fdr_avg` (0.05), `chance_of_playing` (0.025) |
+
+Weights last retuned at GW13 based on correlation analysis (`python explore.py --save`). Each position dict sums to 0.80; the remaining 0.20 is the season-aware consistency blend.
 
 Plus the blended consistency signal (`ppg_last` + `ppg_current` + `form`) shared across all positions with a combined weight of 0.20.
 

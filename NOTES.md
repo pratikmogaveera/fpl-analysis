@@ -962,3 +962,103 @@ The solver returns no solution. Common causes: budget too tight, position requir
 
 #### Why rename `cost` dict to `player_cost`?
 Avoids shadowing the `cost` column name in the DataFrame — prevents confusion when debugging.
+
+---
+
+## GW13 Weight Retune — Mid-Season Correlation Review
+
+### What Changed and Why
+
+After 13 gameweeks, the correlation between scoring factors and `total_points` has shifted significantly from the pre-season/early-season picture. Weights that were validated by backtest at GW2–4 no longer match the data at GW13. This section documents the evidence-based changes made before GW14.
+
+### How correlations shift over the season
+
+**Early season (GW1–2):** `ep_next` is FPL's own model — it leans heavily on last-season data and has near-perfect correlation with `total_points` because both are dominated by the same last-season signal. Stats like `ict_index`, `influence`, and `threat` haven't yet accumulated meaningful variance.
+
+**Mid-season (GW13+):** 13 weeks of real actions have accumulated. `ict_index`, `influence`, and `threat` now reflect actual season-long involvement — they become far more predictive. `ep_next` has to predict outcomes from real in-season variance (rotation, injuries, tactical changes) where FPL's model is less accurate, so its correlation weakens.
+
+### Full correlation comparison (Sep 18 → GW13)
+
+#### GKP (n=20)
+
+| Factor | Sep 18 | GW13 | Change |
+|--------|--------|------|--------|
+| `ep_next` | 0.99 | 0.71 | ↓ |
+| `clean_sheets_per_90` | 0.95 | 0.93 | stable |
+| `saves_per_90` | −0.16 | −0.38 | more negative |
+| `fdr` | −0.09 | −0.05 | stable (noise) |
+
+#### DEF (n=86→83)
+
+| Factor | Sep 18 | GW13 | Change |
+|--------|--------|------|--------|
+| `ep_next` | 0.91 | 0.66 | ↓ significant |
+| `clean_sheets_per_90` | 0.74 | 0.70 | stable |
+| `ict_index` | 0.61 | 0.68 | ↑ |
+| `influence` | 0.59 | 0.54 | slight ↓ |
+| `defensive_contribution_per_90` | 0.19 | 0.30 | ↑ |
+| `fdr` | −0.19 | −0.08 | weakened |
+
+#### MID (n=93→88)
+
+| Factor | Sep 18 | GW13 | Change |
+|--------|--------|------|--------|
+| `ep_next` | 0.96 | 0.62 | ↓ largest drop |
+| `influence` | 0.91 | 0.90 | stable dominant |
+| `ict_index` | 0.83 | 0.87 | ↑ |
+| `expected_goal_involvements` | 0.67 | 0.77 | ↑ |
+| `defensive_contribution_per_90` | 0.22 | **0.02** | ↓ noise |
+| `fdr` | 0.07 | −0.05 | flipped to noise |
+
+#### FWD (n=19→17)
+
+| Factor | Sep 18 | GW13 | Change |
+|--------|--------|------|--------|
+| `ep_next` | 0.98 | 0.75 | ↓ |
+| `ict_index` | 0.88 | **0.96** | ↑ strongest signal |
+| `threat` | 0.64 | **0.88** | ↑ significant |
+| `expected_goals` | 0.62 | 0.78 | ↑ |
+| `fdr` | −0.24 | −0.12 | weakened |
+
+### Weight changes applied
+
+| Position | Factor | Old | New | Reason |
+|----------|--------|-----|-----|--------|
+| GKP | `ep_next` | 0.250 | 0.200 | Corr dropped 0.99→0.71 |
+| GKP | `clean_sheets_per_90` | 0.350 | 0.400 | Strongest stable signal (0.93) |
+| DEF | `ep_next` | 0.350 | 0.250 | Corr dropped 0.91→0.66 |
+| DEF | `defensive_contribution_per_90` | 0.100 | 0.150 | Corr grew 0.19→0.30 |
+| DEF | `clean_sheets_per_90` | 0.125 | 0.175 | Freed budget from ep_next |
+| MID | `ep_next` | 0.275 | 0.150 | Biggest drop of any position: 0.96→0.62 |
+| MID | `defensive_contribution_per_90` | 0.100 | 0.025 | Collapsed to noise (0.22→0.02) |
+| MID | `ict_index` | 0.110 | 0.175 | Corr grew 0.83→0.87 |
+| MID | `influence` | 0.110 | 0.175 | Dominant signal, holds at 0.90 |
+| MID | `expected_goal_involvements` | 0.130 | 0.200 | Corr grew 0.67→0.77 |
+| FWD | `ep_next` | 0.250 | 0.175 | Corr dropped 0.98→0.75 |
+| FWD | `threat` | 0.150 | 0.200 | Corr grew 0.64→0.88 |
+| FWD | `ict_index` | 0.250 | 0.275 | Strongest FWD signal at GW13 (0.96) |
+
+All position weight dicts still sum to 0.80 (+ 0.20 FORM_AND_PPG = 1.0).
+
+### Key takeaways
+
+**`ep_next` weakens mid-season across all positions.** It was strongest pre-season (carrying last-season data) and gradually loses edge as real variance dominates. Don't over-weight it going into the second half of the season.
+
+**Accumulated stats gain strength over time.** `ict_index`, `influence`, `threat`, `expected_goal_involvements` — all improve as more GW data accumulates. By GW13 they're the most predictive signals for outfield positions.
+
+**`defensive_contribution_per_90` for MID is noise by GW13.** It's essentially measuring defensive actions (tackles, interceptions) which don't translate to FPL points for midfielders. Keeping it at 0.025 as a minimal hedge rather than removing it entirely preserves flexibility.
+
+**saves_per_90 inversion is now better justified for GKP.** Went from −0.16 to −0.38 — more negative = stronger evidence that GKs facing more shots play for weaker teams and score fewer points. The inversion logic is correct.
+
+**Season-aware blend at GW13:** `get_season_weights(13)` returns `(0, 0.45, 0.55)` — `ppg_last` is correctly zeroed out, 0.20 budget splits as `0.09 × ppg_current + 0.11 × form`. No change needed to the blend logic.
+
+### Q&A
+
+#### Why didn't the GW2–4 backtest predict these changes?
+A backtest at GW2–4 is validating on only 2–4 GWs of real data. `ep_next` looks great at that point because it's essentially predicting from last-season data, which is the same source as `total_points`. By GW13, the season has diverged from last season — transfers, injuries, tactical changes — and `ep_next`'s accuracy degrades.
+
+#### Should weights be retuned every GW?
+No. Retuning every week introduces overfitting — you'd be chasing noise. A meaningful retune requires enough data for the correlations to have stabilised. Good checkpoints: pre-season (GW0), early season (GW3–5), mid-season (GW12–14), late season (GW28–30).
+
+#### Why keep `defensive_contribution_per_90` in MID at 0.025 rather than dropping it to 0?
+Two reasons: (1) keeping it in the dict makes it easy to bump back up if the correlation recovers; (2) at 0.025 weight it has negligible impact — it won't hurt rankings meaningfully while keeping the structure intact.
