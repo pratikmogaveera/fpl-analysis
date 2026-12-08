@@ -1062,3 +1062,66 @@ No. Retuning every week introduces overfitting — you'd be chasing noise. A mea
 
 #### Why keep `defensive_contribution_per_90` in MID at 0.025 rather than dropping it to 0?
 Two reasons: (1) keeping it in the dict makes it easy to bump back up if the correlation recovers; (2) at 0.025 weight it has negligible impact — it won't hurt rankings meaningfully while keeping the structure intact.
+
+---
+
+## GW14 GKP Weight Fix — Backtest-Driven Sweep
+
+### Finding
+
+After 14 GWs the backtest summary showed:
+
+| Position | avg_model_r | avg_vs_base |
+|----------|-------------|-------------|
+| GKP | 0.422 | **−0.026** |
+| MID | 0.414 | +0.131 |
+| DEF | 0.376 | +0.118 |
+| FWD | 0.466 | +0.156 |
+
+GKP was the only position where the model underperformed naive PPG ranking. avg_base_r for GKP was 0.448 — the highest of any position — meaning GKP points are more predictable by season PPG alone than any other position.
+
+### Root cause
+
+`clean_sheets_per_90` at 0.40 was the dominant GKP factor. It's a strong season-long predictor (corr 0.93 at GW13) but it proxies **team quality** — Arsenal/Brighton/Liverpool keepers keep more clean sheets because their teams are better. `points_per_game` already encodes this same team quality signal. The model was double-counting: PPG → team quality → clean sheets per 90 → PPG (via FORM_AND_PPG). Adding `clean_sheets_per_90` on top of a PPG-based consistency signal amplified the same underlying information rather than adding independent signal.
+
+`ep_next` at 0.20 is forward-looking (FPL's own prediction for the next GW) and doesn't derive from historical team quality in the same way. It adds genuinely independent signal — fixture difficulty, projected opponent strength, recent form — that PPG doesn't capture.
+
+### Sweep methodology
+
+Shifted weight from `clean_sheets_per_90` to `ep_next` in 0.10 steps, running the full 14-GW backtest after each change:
+
+| ep_next | clean_sheets_per_90 | avg_model_r | avg_vs_base |
+|---------|---------------------|-------------|-------------|
+| 0.20 (original) | 0.40 | 0.422 | −0.026 |
+| 0.35 | 0.25 | 0.430 | −0.018 |
+| **0.45** | **0.15** | **0.436** | **−0.012** |
+| 0.55 | 0.05 | 0.423 | −0.025 |
+
+Optimal at `ep_next: 0.45, clean_sheets_per_90: 0.15`. Going further hurt — avg_model_r dropped and min_r fell to 0.066 (more variance, less reliability).
+
+### Final GKP weights after fix
+
+```python
+GKP_WEIGHTS = {
+    "ep_next":                    0.450,
+    "fdr_avg":                    0.050,
+    "chance_of_playing_next_round": 0.025,
+    "clean_sheets_per_90":        0.150,
+    "saves_per_90":               0.125,
+}
+```
+
+### Residual gap
+
+avg_vs_base improved from −0.026 to −0.012 but remains negative. The remaining gap is likely structural: GKP points are dominated by which team a keeper plays for, and that's already captured by PPG. No weight combination of these 5 factors can fully close the gap. For GKP transfer decisions the practical takeaway is: use `ep_next` and PPG directly — treat the model ranking as a tiebreaker, not a primary signal.
+
+### Key takeaway: backtest sweep as a tuning method
+
+This is the correct process for weight tuning when correlation analysis isn't giving a clear signal:
+1. Identify the broken position from backtest summary (avg_vs_base negative/weak)
+2. Hypothesise which factor is adding noise vs which is adding signal
+3. Shift weight between them in discrete steps (0.10 per step)
+4. Run full backtest after each step
+5. Stop at the peak — going past it always hurts
+
+**Overfitting caveat:** this method uses historical GW data to find optimal weights for those same GWs. The improvement shown (−0.026 → −0.012) is in-sample. The true test is whether GW15+ backtest also shows improvement. Track avg_vs_base for GKP over the next 3 GWs to validate.

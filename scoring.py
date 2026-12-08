@@ -92,12 +92,19 @@ PRESEASON_DATA_SHEET: str = "GW0"
 # Run `python explore.py --save` to regenerate heatmaps before retuning.
 
 GKP_WEIGHTS: dict[str, float] = {
-    "ep_next":                    0.200,  # cut 0.25→0.20; corr dropped 0.99→0.71 by GW13
+    "ep_next":                    0.450,  # bumped 0.20→0.45; forward-looking, independent of PPG
     "fdr_avg":                    0.050,
     "chance_of_playing_next_round": 0.025,
-    "clean_sheets_per_90":        0.400,  # bumped 0.35→0.40; dominant signal, holds at 0.93
+    "clean_sheets_per_90":        0.150,  # cut 0.40→0.15; was double-counting team quality already in PPG
     "saves_per_90":               0.125,  # inverted + dampened; inversion justified (corr −0.16→−0.38)
 }  # sum = 0.80
+# GW14 retune: backtest avg_vs_base = -0.026 over 14 GWs — model underperforming naive PPG.
+# Root cause: clean_sheets_per_90 at 0.40 proxied team quality, which PPG already captures.
+# Fix found via backtest sweep: shift 0.25 from clean_sheets_per_90 → ep_next.
+# Tested 0.20/0.35/0.45/0.55 for ep_next — 0.45 is optimal (avg_vs_base -0.026→-0.012).
+# GW14 retune: backtest avg_vs_base = -0.026 over 14 GWs — model underperforming naive PPG.
+# Root cause: clean_sheets_per_90 at 0.40 proxies team quality, which PPG already captures.
+# Fix: shift 0.25 from clean_sheets_per_90 → ep_next (forward-looking, not correlated with PPG).
 
 DEF_WEIGHTS: dict[str, float] = {
     "ep_next":                       0.250,  # cut 0.35→0.25; corr dropped 0.91→0.66 by GW13
