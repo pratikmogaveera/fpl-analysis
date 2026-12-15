@@ -92,19 +92,16 @@ PRESEASON_DATA_SHEET: str = "GW0"
 # Run `python explore.py --save` to regenerate heatmaps before retuning.
 
 GKP_WEIGHTS: dict[str, float] = {
-    "ep_next":                    0.450,  # bumped 0.20→0.45; forward-looking, independent of PPG
-    "fdr_avg":                    0.050,
-    "chance_of_playing_next_round": 0.025,
-    "clean_sheets_per_90":        0.150,  # cut 0.40→0.15; was double-counting team quality already in PPG
-    "saves_per_90":               0.125,  # inverted + dampened; inversion justified (corr −0.16→−0.38)
+    "ep_next": 0.750,  # bumped 0.45→0.75; only genuinely independent signal (corr 0.74 with total_points, 0.76 with PPG)
+    "fdr_avg": 0.050,
 }  # sum = 0.80
-# GW14 retune: backtest avg_vs_base = -0.026 over 14 GWs — model underperforming naive PPG.
-# Root cause: clean_sheets_per_90 at 0.40 proxied team quality, which PPG already captures.
-# Fix found via backtest sweep: shift 0.25 from clean_sheets_per_90 → ep_next.
-# Tested 0.20/0.35/0.45/0.55 for ep_next — 0.45 is optimal (avg_vs_base -0.026→-0.012).
-# GW14 retune: backtest avg_vs_base = -0.026 over 14 GWs — model underperforming naive PPG.
-# Root cause: clean_sheets_per_90 at 0.40 proxies team quality, which PPG already captures.
-# Fix: shift 0.25 from clean_sheets_per_90 → ep_next (forward-looking, not correlated with PPG).
+# GW15 retune: avg_vs_base still -0.019 after GW14 ep_next bump — model still losing to naive PPG.
+# Root cause identified via GW15 correlation data:
+#   clean_sheets_per_90: corr 0.93 with total_points but 0.92 with PPG — purely collinear, zero independent signal
+#   saves_per_90:        corr -0.13 with total_points — noise
+#   chance_of_playing:   NaN across all GKPs (no injury concerns) — zero variance, contributes nothing
+# All three dropped. Budget (0.30) moved to ep_next — the only factor independent of PPG.
+# Model simplified to: ep_next(0.75) + fdr(0.05) + consistency blend(0.20).
 
 DEF_WEIGHTS: dict[str, float] = {
     "ep_next":                       0.250,  # cut 0.35→0.25; corr dropped 0.91→0.66 by GW13
