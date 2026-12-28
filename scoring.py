@@ -89,6 +89,9 @@ PRESEASON_DATA_SHEET: str = "GW0"
 # via get_season_weights() and merged in apply_scoring_pipeline().
 #
 # Weights last retuned at GW13 based on per-position correlation analysis.
+# GW17 sweep (7 configs × GW15–17): GW13 weights won all three positions.
+# Correlation-backed changes (ict↑, ep_next↓ for DEF; fdr drop for MID/FWD) all
+# underperformed over the 3-GW window. Next retune checkpoint: GW25–28.
 # Run `python explore.py --save` to regenerate heatmaps before retuning.
 
 GKP_WEIGHTS: dict[str, float] = {
